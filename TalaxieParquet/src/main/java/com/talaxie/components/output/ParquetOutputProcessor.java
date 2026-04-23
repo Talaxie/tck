@@ -96,48 +96,73 @@ public class ParquetOutputProcessor implements Serializable {
             return null;
         }
 
-        try {
-            switch (entry.getType()) {
-                case INT:
-                    if (value instanceof Number) return ((Number) value).intValue();
-                    return Integer.parseInt(value.toString());
+        switch (entry.getType()) {
+            case INT:
+                if (value instanceof Number number) {
+                    return number.intValue();
+                }
+                return Integer.parseInt(value.toString());
 
-                case LONG:
-                    if (value instanceof Number) return ((Number) value).longValue();
-                    return Long.parseLong(value.toString());
+            case LONG:
+                if (value instanceof Number number) {
+                    return number.longValue();
+                }
+                return Long.parseLong(value.toString());
 
-                case FLOAT:
-                    if (value instanceof Number) return ((Number) value).floatValue();
-                    return Float.parseFloat(value.toString());
+            case FLOAT:
+                if (value instanceof Number number) {
+                    return number.floatValue();
+                }
+                return Float.parseFloat(value.toString());
 
-                case DOUBLE:
-                    if (value instanceof Number) return ((Number) value).doubleValue();
-                    return Double.parseDouble(value.toString());
+            case DOUBLE:
+                if (value instanceof Number number) {
+                    return number.doubleValue();
+                }
+                return Double.parseDouble(value.toString());
 
-                case BOOLEAN:
-                    return Boolean.valueOf(value.toString());
+            case BOOLEAN:
+                if (value instanceof Boolean booleanValue) {
+                    return booleanValue;
+                }
+                return Boolean.parseBoolean(value.toString());
 
-                case DATETIME:
-                    if (value instanceof java.time.Instant instant) {
-                        return instant.toEpochMilli();
-                    }
-                    if (value instanceof java.time.LocalDateTime dt) {
-                        return dt.atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
-                    }
-                    if (value instanceof java.time.LocalDate date) {
-                        return date.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
-                    }
-                    return null;
+            case DATETIME:
+                if (value instanceof Number number) {
+                    return number.longValue();
+                }
+                if (value instanceof java.time.ZonedDateTime zonedDateTime) {
+                    return zonedDateTime.toInstant().toEpochMilli();
+                }
+                if (value instanceof java.time.Instant instant) {
+                    return instant.toEpochMilli();
+                }
+                if (value instanceof java.time.LocalDateTime localDateTime) {
+                    return localDateTime.atZone(java.time.ZoneId.of("UTC")).toInstant().toEpochMilli();
+                }
+                if (value instanceof java.time.LocalDate localDate) {
+                    return localDate.atStartOfDay(java.time.ZoneId.of("UTC")).toInstant().toEpochMilli();
+                }
+                if (value instanceof java.sql.Timestamp timestamp) {
+                    return timestamp.getTime();
+                }
+                if (value instanceof java.sql.Date sqlDate) {
+                    return sqlDate.getTime();
+                }
+                if (value instanceof java.util.Date utilDate) {
+                    return utilDate.getTime();
+                }
+                throw new IllegalArgumentException("Unsupported DATETIME value type: " + value.getClass().getName());
 
-                case BYTES:
-                    return value instanceof byte[] ? value : value.toString().getBytes();
+            case BYTES:
+                if (value instanceof byte[] bytes) {
+                    return bytes;
+                }
+                return value.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
 
-                case STRING:
-                default:
-                    return value.toString();
-            }
-        } catch (Exception e) {
-            throw e;
+            case STRING:
+            default:
+                return value.toString();
         }
     }
 

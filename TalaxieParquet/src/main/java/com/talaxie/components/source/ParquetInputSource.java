@@ -8,15 +8,14 @@ import com.talaxie.components.service.LocalInputFile;
 import com.talaxie.components.service.ParquetUtils;
 import org.apache.parquet.column.ColumnReader;
 import org.apache.parquet.column.page.PageReadStore;
+import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
-import org.apache.parquet.schema.PrimitiveType;
-import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.schema.OriginalType;
+import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
-
 import org.talend.sdk.component.api.configuration.Option;
 import org.talend.sdk.component.api.input.Producer;
 import org.talend.sdk.component.api.meta.Documentation;
@@ -36,27 +35,31 @@ import java.util.Map;
 @Documentation("Low-level Parquet reader without Hadoop FS, compatible with Talend Studio.")
 public class ParquetInputSource implements Serializable {
 
+    private static final ZoneId UTC_ZONE_ID = ZoneId.of("UTC");
+
     private final ParquetInputMapperConfiguration configuration;
     private final RecordBuilderFactory recordBuilderFactory;
 
-    // === Parquet structures ===
     private transient ParquetFileReader fileReader;
     private transient MessageType schema;
     private transient PageReadStore currentGroup;
     private transient Map<String, ColumnReader> columnReaders;
     private long rowsRemaining;
 
-    public ParquetInputSource(
-            @Option("configuration") final ParquetInputMapperConfiguration configuration,
-            final RecordBuilderFactory recordBuilderFactory) {
-
+    public ParquetInputSource(@Option("configuration") final ParquetInputMapperConfiguration configuration, final RecordBuilderFactory recordBuilderFactory) {
         this.configuration = configuration;
         this.recordBuilderFactory = recordBuilderFactory;
+        this.initFields();
     }
 
-    // ============================================================
-    // Init : ouverture du fichier et premier row group
-    // ============================================================
+    private void initFields() {
+        this.fileReader = null;
+        this.schema = null;
+        this.currentGroup = null;
+        this.columnReaders = null;
+        this.rowsRemaining = 0L;
+    }
+
     @PostConstruct
     public void init() {
         ParquetInputDataset dataset = configuration.getDataset();
@@ -70,7 +73,6 @@ public class ParquetInputSource implements Serializable {
             this.schema = footer.getFileMetaData().getSchema();
 
             loadNextRowGroup();
-
         } catch (IOException e) {
             throw new IllegalStateException("Unable to open Parquet file: " + path, e);
         }
@@ -89,31 +91,33 @@ public class ParquetInputSource implements Serializable {
         this.rowsRemaining = currentGroup.getRowCount();
     }
 
-    // ============================================================
-    // Lecture d'une ligne
-    // ============================================================
     @Producer
     public Record next() {
         try {
             if (columnReaders == null || rowsRemaining == 0) {
                 loadNextRowGroup();
                 if (columnReaders == null) {
-                    return null; // EOF
+                    return null;
                 }
             }
 
             Record.Builder builder = recordBuilderFactory.newRecordBuilder();
 
-
-            for (String colName : columnReaders.keySet()) {
-                ColumnReader reader = columnReaders.get(colName);
+            for (Map.Entry<String, ColumnReader> entry : columnReaders.entrySet()) {
+                String colName = entry.getKey();
+                ColumnReader reader = entry.getValue();
 
                 ColumnDescriptor descriptor = reader.getDescriptor();
                 PrimitiveType primitiveType = descriptor.getPrimitiveType();
-
                 PrimitiveTypeName physicalType = primitiveType.getPrimitiveTypeName();
                 LogicalTypeAnnotation logicalType = primitiveType.getLogicalTypeAnnotation();
-                OriginalType originalType = primitiveType.getOriginalType(); // fallback si besoin
+                OriginalType originalType = primitiveType.getOriginalType();
+
+                if (isCurrentValueNull(reader, descriptor)) {
+                    writeNullValue(builder, colName, physicalType, logicalType, originalType);
+                    reader.consume();
+                    continue;
+                }
 
                 switch (physicalType) {
                     case BOOLEAN:
@@ -121,43 +125,21 @@ public class ParquetInputSource implements Serializable {
                         break;
 
                     case INT32:
-                        // DATE logique stockée en INT32 (jours depuis epoch)
-                        if (logicalType instanceof LogicalTypeAnnotation.DateLogicalTypeAnnotation
-                                || originalType == OriginalType.DATE) {
-
+                        if (logicalType instanceof LogicalTypeAnnotation.DateLogicalTypeAnnotation || originalType == OriginalType.DATE) {
                             int daysSinceEpoch = reader.getInteger();
                             LocalDate localDate = LocalDate.ofEpochDay(daysSinceEpoch);
-
-                            // Talend ne distingue pas DATE vs DATETIME, donc on met minuit
-                            ZonedDateTime zdt = localDate.atStartOfDay(ZoneId.of("UTC"));
-                            builder.withDateTime(colName, zdt);
+                            ZonedDateTime zonedDateTime = localDate.atStartOfDay(UTC_ZONE_ID);
+                            builder.withDateTime(colName, zonedDateTime);
                         } else {
                             builder.withInt(colName, reader.getInteger());
                         }
                         break;
 
                     case INT64:
-                        // TIMESTAMP logique stockée en INT64
-                        if (logicalType instanceof LogicalTypeAnnotation.TimestampLogicalTypeAnnotation ts) {
-                            long raw = reader.getLong();
-
-                            Instant instant;
-                            switch (ts.getUnit()) {
-                                case MILLIS:
-                                    instant = Instant.ofEpochMilli(raw);
-                                    break;
-                                case MICROS:
-                                    instant = Instant.ofEpochSecond(0, raw * 1_000L);
-                                    break;
-                                case NANOS:
-                                    instant = Instant.ofEpochSecond(0, raw);
-                                    break;
-                                default:
-                                    instant = Instant.ofEpochMilli(raw);
-                            }
-
-                            ZonedDateTime zdt = instant.atZone(ZoneId.of("UTC"));
-                            builder.withDateTime(colName, zdt);
+                        if (logicalType instanceof LogicalTypeAnnotation.TimestampLogicalTypeAnnotation timestampLogicalTypeAnnotation) {
+                            long rawValue = reader.getLong();
+                            ZonedDateTime zonedDateTime = toZonedDateTime(rawValue, timestampLogicalTypeAnnotation);
+                            builder.withDateTime(colName, zonedDateTime);
                         } else {
                             builder.withLong(colName, reader.getLong());
                         }
@@ -172,13 +154,11 @@ public class ParquetInputSource implements Serializable {
                         break;
 
                     case BINARY:
-                        // à adapter si tu as des DECIMAL(BINARY) ou des BINARY non texte
                         builder.withString(colName, reader.getBinary().toStringUsingUTF8());
                         break;
 
                     default:
-                        System.out.println("Unsupported type: " + physicalType
-                                + " (logical=" + logicalType + ", original=" + originalType + ")");
+                        System.out.println("Unsupported type: " + physicalType + " (logical=" + logicalType + ", original=" + originalType + ")");
                         builder.withString(colName, null);
                         break;
                 }
@@ -188,15 +168,66 @@ public class ParquetInputSource implements Serializable {
 
             rowsRemaining--;
             return builder.build();
-
         } catch (Exception e) {
             throw new IllegalStateException("Error reading Parquet row", e);
         }
     }
 
-    // ============================================================
-    // Cleanup
-    // ============================================================
+    private boolean isCurrentValueNull(ColumnReader reader, ColumnDescriptor descriptor) {
+        return reader.getCurrentDefinitionLevel() < descriptor.getMaxDefinitionLevel();
+    }
+
+    private void writeNullValue(Record.Builder builder, String colName, PrimitiveTypeName physicalType, LogicalTypeAnnotation logicalType, OriginalType originalType) {
+        switch (physicalType) {
+            case INT32:
+                if (logicalType instanceof LogicalTypeAnnotation.DateLogicalTypeAnnotation || originalType == OriginalType.DATE) {
+                    builder.withDateTime(colName, (ZonedDateTime) null);
+                }
+                break;
+
+            case INT64:
+                if (logicalType instanceof LogicalTypeAnnotation.TimestampLogicalTypeAnnotation) {
+                    builder.withDateTime(colName, (ZonedDateTime) null);
+                }
+                break;
+
+            case BINARY:
+                builder.withString(colName, null);
+                break;
+
+            case BOOLEAN:
+            case FLOAT:
+            case DOUBLE:
+            default:
+                // Ne rien écrire pour représenter null
+                break;
+        }
+    }
+
+    private ZonedDateTime toZonedDateTime(long rawValue, LogicalTypeAnnotation.TimestampLogicalTypeAnnotation timestampLogicalTypeAnnotation) {
+        Instant instant;
+
+        switch (timestampLogicalTypeAnnotation.getUnit()) {
+            case MILLIS:
+                instant = Instant.ofEpochMilli(rawValue);
+                break;
+
+            case MICROS:
+                instant = Instant.ofEpochSecond(rawValue / 1_000_000L, (rawValue % 1_000_000L) * 1_000L);
+                break;
+
+            case NANOS:
+                instant = Instant.ofEpochSecond(rawValue / 1_000_000_000L, rawValue % 1_000_000_000L);
+                break;
+
+            default:
+                instant = Instant.ofEpochMilli(rawValue);
+                break;
+        }
+
+        return instant.atZone(UTC_ZONE_ID);
+    }
+
     @PreDestroy
     public void release() {
         try {
@@ -204,6 +235,7 @@ public class ParquetInputSource implements Serializable {
                 fileReader.close();
             }
         } catch (IOException ignored) {
+            // Rien
         }
     }
 }
